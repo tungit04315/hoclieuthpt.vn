@@ -1,45 +1,163 @@
 rules_version = '2';
-// Nguyên tắc: client chỉ ĐỌC dữ liệu của chính mình + danh mục/học liệu đã xuất bản.
-// MỌI thao tác ghi quan trọng đi qua Cloud Functions (Admin SDK bỏ qua rules).
+// KHÔNG dùng Cloud Functions: trình duyệt ghi thẳng vào Firestore, Security Rules là lớp bảo vệ duy nhất.
+// Vai trò và trạng thái khóa lấy từ tài liệu users/{uid} (không dùng custom claims).
+//   - Học sinh tự đăng ký chỉ tạo được hồ sơ STUDENT/ACTIVE của chính mình (không tự nâng quyền được).
+//   - Chỉ ADMIN đổi vai trò/khóa tài khoản, quản lý danh mục, duyệt học liệu, nội dung trang chủ.
+//   - TEACHER chỉ tạo/sửa/xóa học liệu CỦA MÌNH ở trạng thái nháp/bị từ chối, gửi duyệt chứ không tự đăng được.
+//   - Bộ đếm (lượt xem/tải/yêu thích, sách đang mượn) chỉ được đổi đúng ±1.
 service cloud.firestore {
   match /databases/{database}/documents {
-    function hasRole() { return request.auth != null && request.auth.token.role in ['STUDENT', 'TEACHER', 'ADMIN']; }
-    function isAdmin() { return hasRole() && request.auth.token.role == 'ADMIN'; }
-    function isOwner(uid) { return hasRole() && request.auth.uid == uid; }
 
+    function signedIn() { return request.auth != null; }
+    function profilePath(uid) { return /databases/$(database)/documents/users/$(uid); }
+    function hasProfile() { return signedIn() && exists(profilePath(request.auth.uid)); }
+    function me() { return get(profilePath(request.auth.uid)).data; }
+    function active() { return hasProfile() && me().status == 'ACTIVE'; }
+    function isAdmin() { return active() && me().role == 'ADMIN'; }
+    function isTeacher() { return active() && me().role == 'TEACHER'; }
+    function isOwner(uid) { return active() && request.auth.uid == uid; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function isStr(v, minLen, maxLen) { return v is string && v.size() >= minLen && v.size() <= maxLen; }
+
+    /* ---------- Hồ sơ người dùng ---------- */
     match /users/{uid} {
-      allow read: if isOwner(uid) || isAdmin();
-      allow write: if false;
+      // Đọc hồ sơ của chính mình (kể cả khi bị khóa, để app báo lý do); admin đọc/liệt kê tất cả
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin();
 
-      match /bookmarks/{id}     { allow read: if isOwner(uid); allow write: if false; }
-      match /viewState/{id}     { allow read, write: if false; }
-      match /viewHistory/{id}   { allow read: if isOwner(uid); allow delete: if isOwner(uid); allow create, update: if false; }
-      match /searchHistory/{id} { allow read: if isOwner(uid); allow delete: if isOwner(uid); allow create, update: if false; }
+      // Tự đăng ký: chỉ STUDENT + ACTIVE, email trùng email đăng nhập, không có mã học sinh. Admin tạo tài khoản bất kỳ.
+      allow create: if isAdmin()
+        || (signedIn() && request.auth.uid == uid && !hasProfile()
+            && request.resource.data.role == 'STUDENT' && request.resource.data.status == 'ACTIVE'
+            && request.resource.data.email == request.auth.token.email
+            && request.resource.data.get('studentCode', null) == null
+            && isStr(request.resource.data.fullName, 1, 100)
+            && request.resource.data.keys().hasOnly(['email', 'contactEmail', 'phone', 'studentCode', 'fullName', 'role', 'status',
+                                                    'avatarUrl', 'createdAt', 'updatedAt', 'lastLoginAt']));
+
+      // Chủ tài khoản chỉ sửa thông tin cá nhân (KHÔNG sửa được role/status/studentCode/email đăng nhập)
+      allow update: if (isOwner(uid)
+            && changed().hasOnly(['fullName', 'phone', 'contactEmail', 'school', 'className', 'gender', 'dateOfBirth', 'avatarUrl',
+                                  'gradeId', 'gradeName', 'lastLoginAt', 'prevLoginAt', 'updatedAt'])
+            && (!('fullName' in changed()) || isStr(request.resource.data.fullName, 2, 100)))
+        // Admin sửa mọi tài khoản, nhưng không tự đổi vai trò/khóa chính mình
+        || (isAdmin() && (request.auth.uid != uid || !changed().hasAny(['role', 'status'])));
+      allow delete: if false;
+
+      match /bookmarks/{id}     { allow read, write: if isOwner(uid); }
+      match /viewState/{id}     { allow read, write: if isOwner(uid); }
+      match /viewHistory/{id}   { allow read, write: if isOwner(uid); }
+      match /searchHistory/{id} { allow read, write: if isOwner(uid); }
+      match /settings/{id} {
+        allow read: if isOwner(uid);
+        allow write: if isOwner(uid) && request.resource.data.keys().hasOnly(['remind', 'notify', 'notifyPending', 'autoQueue']);
+      }
       match /notifications/{id} {
         allow read: if isOwner(uid);
-        // Chỉ được đổi cờ isRead, không sửa nội dung thông báo
-        allow update: if isOwner(uid) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']);
-        allow create, delete: if false;
+        allow create: if isAdmin();
+        // Chỉ được đánh dấu đã đọc, không sửa nội dung
+        allow update: if isOwner(uid) && changed().hasOnly(['isRead']);
+        allow delete: if false;
+      }
+      // Lượt mượn sách: mỗi người chỉ thấy/ghi của mình, chỉ đi theo 2 bước hợp lệ: gia hạn 1 lần hoặc trả sách
+      match /loans/{lid} {
+        allow read: if isOwner(uid);
+        allow create: if isOwner(uid)
+          && request.resource.data.status == 'BORROWING' && request.resource.data.renewCount == 0
+          && request.resource.data.borrowedAt == request.time
+          && request.resource.data.dueDate > request.time && request.resource.data.dueDate <= request.time + duration.value(20, 'd')
+          && isStr(request.resource.data.bookId, 1, 200)
+          && request.resource.data.keys().hasOnly(['bookId', 'title', 'author', 'category', 'color', 'borrowedAt', 'dueDate', 'renewCount', 'status', 'returnedAt']);
+        allow update: if isOwner(uid) && resource.data.status == 'BORROWING' && (
+            (changed().hasOnly(['dueDate', 'renewCount']) && resource.data.renewCount == 0 && request.resource.data.renewCount == 1
+              && resource.data.dueDate > request.time
+              && request.resource.data.dueDate > resource.data.dueDate && request.resource.data.dueDate <= resource.data.dueDate + duration.value(8, 'd'))
+            || (changed().hasOnly(['status', 'returnedAt']) && request.resource.data.status == 'RETURNED' && request.resource.data.returnedAt == request.time));
+        allow delete: if false;
       }
     }
 
-    // Danh mục: học sinh chỉ thấy mục ACTIVE
+    /* ---------- Danh mục: học sinh/giáo viên chỉ thấy mục ACTIVE; chỉ admin ghi ---------- */
     match /{catalog}/{id} {
-      allow read: if hasRole() && catalog in ['subjects', 'grades', 'topics', 'resourceTypes'] && (resource.data.status == 'ACTIVE' || isAdmin());
-      allow write: if false;
+      allow get, list: if catalog in ['subjects', 'grades', 'topics', 'resourceTypes']
+        && (isAdmin() || (active() && resource.data.status == 'ACTIVE'));
+      allow write: if isAdmin() && catalog in ['subjects', 'grades', 'topics', 'resourceTypes'];
     }
-    match /settings/{id} { allow read: if hasRole(); allow write: if false; }
+    // Nội dung trang chủ (Giới thiệu + Hướng dẫn)
+    match /settings/{id} {
+      allow read: if active();
+      allow write: if isAdmin();
+    }
 
-    // Học liệu: học sinh chỉ đọc được bản PUBLISHED và chưa xóa. Đường dẫn file nằm ở subcollection `files` (chỉ admin).
+    /* ---------- Sách giấy ---------- */
+    match /books/{id} {
+      allow read: if active();
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        // Người dùng chỉ đổi số cuốn đang mượn đúng ±1, trong khoảng [0, số bản]
+        || (active() && changed().hasOnly(['borrowedCount'])
+            && request.resource.data.borrowedCount >= 0 && request.resource.data.borrowedCount <= resource.data.copies
+            && (request.resource.data.borrowedCount == resource.data.get('borrowedCount', 0) + 1
+                || request.resource.data.borrowedCount == resource.data.get('borrowedCount', 0) - 1));
+    }
+
+    /* ---------- Học liệu ---------- */
     match /resources/{rid} {
-      allow read: if hasRole() && ((resource.data.status == 'PUBLISHED' && resource.data.deleted == false) || isAdmin());
-      allow write: if false;
-      match /files/{fid}         { allow read: if isAdmin(); allow write: if false; }
-      match /statusHistory/{id}  { allow read: if isAdmin(); allow write: if false; }
-      match /reviews/{id}        { allow read: if isAdmin(); allow write: if false; }
+      // Học sinh: chỉ bản đã đăng + chưa xóa. Giáo viên: thêm các bản của mình. Admin: tất cả.
+      allow get, list: if isAdmin()
+        || (active() && ((resource.data.status == 'PUBLISHED' && resource.data.deleted == false)
+                         || resource.data.createdBy == request.auth.uid));
+
+      allow create: if isAdmin()
+        || (isTeacher() && request.resource.data.createdBy == request.auth.uid
+            && request.resource.data.status in ['DRAFT', 'PENDING_REVIEW'] && request.resource.data.deleted == false
+            && request.resource.data.viewCount == 0 && request.resource.data.downloadCount == 0 && request.resource.data.favoriteCount == 0
+            && request.resource.data.get('publishedAt', null) == null
+            && isStr(request.resource.data.title, 3, 200));
+
+      allow update: if isAdmin()
+        // Giáo viên: sửa bản nháp/bị từ chối của mình, chỉ được chuyển sang DRAFT hoặc PENDING_REVIEW, không đụng tới bộ đếm/chủ sở hữu
+        || (isTeacher() && resource.data.createdBy == request.auth.uid && resource.data.status in ['DRAFT', 'REJECTED']
+            && request.resource.data.status in ['DRAFT', 'PENDING_REVIEW']
+            && changed().hasOnly(['title', 'slug', 'authorName', 'description', 'subjectId', 'subjectName', 'gradeId', 'gradeName', 'topicId', 'topicName',
+                                  'resourceTypeId', 'resourceTypeName', 'resourceTypeCode', 'onlineUrl', 'videoUrl', 'status', 'rejectReason',
+                                  'titleNorm', 'searchText', 'updatedAt'])
+            && isStr(request.resource.data.title, 3, 200))
+        // Bộ đếm của học liệu đã đăng: chỉ tăng/giảm đúng 1 đơn vị
+        || (active() && resource.data.status == 'PUBLISHED' && resource.data.deleted == false && (
+              (changed().hasOnly(['viewCount']) && request.resource.data.viewCount == resource.data.get('viewCount', 0) + 1)
+           || (changed().hasOnly(['downloadCount']) && request.resource.data.downloadCount == resource.data.get('downloadCount', 0) + 1)
+           || (changed().hasOnly(['favoriteCount']) && request.resource.data.favoriteCount >= 0
+               && (request.resource.data.favoriteCount == resource.data.get('favoriteCount', 0) + 1
+                   || request.resource.data.favoriteCount == resource.data.get('favoriteCount', 0) - 1))));
+
+      allow delete: if isAdmin()
+        || (isTeacher() && resource.data.createdBy == request.auth.uid && resource.data.status in ['DRAFT', 'REJECTED', 'PENDING_REVIEW']);
+
+      // Tệp đính kèm: đọc được khi học liệu đã đăng (để tải xuống); chỉ admin ghi
+      match /files/{fid} {
+        allow read: if active() && (isAdmin() || get(/databases/$(database)/documents/resources/$(rid)).data.status == 'PUBLISHED');
+        allow write: if isAdmin();
+      }
     }
 
-    // audit_logs, download_history, stats_daily, resource_requests (yêu cầu tài liệu)...: chỉ Cloud Functions truy cập
+    /* ---------- Yêu cầu bổ sung học liệu ---------- */
+    match /resource_requests/{id} {
+      allow create: if active() && request.resource.data.userId == request.auth.uid && request.resource.data.status == 'NEW'
+        && request.resource.data.createdAt == request.time && isStr(request.resource.data.text, 5, 300)
+        && request.resource.data.keys().hasOnly(['userId', 'userName', 'text', 'subjectId', 'gradeId', 'resourceTypeId', 'status', 'createdAt']);
+      allow read: if isAdmin() || (active() && resource.data.userId == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    /* ---------- Nhật ký hoạt động: chỉ admin ghi thêm/đọc, không ai sửa hay xóa ---------- */
+    match /audit_logs/{id} {
+      allow read: if isAdmin();
+      allow create: if isAdmin() && request.resource.data.actorId == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // Mọi đường dẫn khác: từ chối
     match /{document=**} { allow read, write: if false; }
   }
 }

@@ -1,11 +1,9 @@
 // Chạy: node tests/ai-search.test.mjs   (không cần Firebase, không cần cài thêm gói)
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import * as core from '../search-core.js';
 import { parseIntent, ask, composeText } from '../ai-engine.js';
 
-const require = createRequire(import.meta.url);
-const P = require('../functions/src/lib/pure.js'); // thuật toán server
+const P = core; // search-core.js là bản cài đặt tìm kiếm duy nhất (không còn server)
 let pass = 0; const t = (name, fn) => Promise.resolve().then(fn).then(() => { pass++; console.log('  ✓', name); }, (e) => { console.error('  ✗', name, '\n   ', e.message); process.exitCode = 1; });
 
 /* ---- Dữ liệu mẫu (cùng mô hình với Firestore `resources`) ---- */
@@ -22,33 +20,31 @@ const RAW = [
   mk('d', 'Vòng lặp trong Python', 'Tin học', '10', ['VIDEO', 'Video bài giảng'], 'Phạm Thu Dung', 'Học lập trình Python cơ bản với vòng lặp', 500, 3),
   mk('e', 'Tóm tắt Hóa học 12', 'Hóa học', '12', ['SUMMARY', 'Tài liệu tóm tắt'], 'Võ Minh Em', 'Tóm tắt kiến thức', 50, 90),
 ];
-const items = RAW.map((r) => ({ ...r, ...P.derive(r) })); // `derive` của server
+const items = RAW.map((r) => ({ ...r, ...P.derive(r) })); // derive của search-core.js
 const catalog = {
   subjects: [...new Set(RAW.map((r) => r.subjectName))].map((n) => ({ id: n.toLowerCase().replace(/\s/g, '-'), name: n })),
   grades: ['10', '11', '12'].map((n) => ({ id: n, name: n })),
   resourceTypes: [['VIDEO', 'Video bài giảng'], ['EXERCISE', 'Bài tập'], ['EXAM', 'Đề thi'], ['SUMMARY', 'Tài liệu tóm tắt']].map(([id, name]) => ({ id, name, code: id })),
 };
-/** Giả lập Api.search: gọi rankSearch của SERVER (pure.js) → chứng minh trợ lý dùng đúng thuật toán dự án. */
+/** Giả lập Api.search: gọi rankSearch của search-core.js (cũng là thuật toán firebase-api.js dùng). */
 const search = async ({ q = '', subjectId, gradeId, topicId, resourceTypeId, author, sort, limit = 20 }) => {
   const rows = P.rankSearch(items, { q, filters: { subjectId, gradeId, topicId, resourceTypeId, author }, sort, now: NOW });
   return { items: rows.slice(0, limit).map((r) => ({ id: r.id, title: r.title, author: r.authorName, subject: { name: r.subjectName }, grade: { name: r.gradeName }, resourceType: { name: r.resourceTypeName }, summary: r.description })), pagination: { total: rows.length } };
 };
 const run = (q) => ask(q, { search, cat: catalog });
 
-console.log('1) search-core.js ≡ pure.js (cùng thuật toán)');
-await t('normalize & tokenize giống nhau', () => {
-  for (const s of ['Em cần tài liệu về vòng lặp Python lớp 10', 'ĐỒ THỊ hàm số', 'lập trình java', 'C++ và C# cơ bản', '  ']) {
-    assert.equal(core.normalize(s), P.normalize(s)); assert.deepEqual(core.tokenize(s), P.tokenize(s));
-  }
+console.log('1) search-core.js (thuật toán tìm kiếm dùng chung với firebase-api.js)');
+await t('normalize bỏ dấu và tokenize bỏ từ dừng', () => {
+  assert.equal(core.normalize('ĐỒ THỊ hàm số'), 'do thi ham so');
+  assert.deepEqual(core.tokenize('Em cần tài liệu về vòng lặp Python lớp 10'), ['vong', 'lap', 'python', '10']);
+  assert.deepEqual(core.tokenize('  '), []);
 });
-await t('rankSearch cho thứ tự và điểm giống hệt', () => {
-  for (const q of ['ham so', 'bat phuong trinh', 'vong lap python', 'lap trinh java', 'toan', '']) {
-    for (const sort of [undefined, 'newest', 'popular', 'title']) {
-      const a = core.rankSearch(items, { q, sort, now: NOW }), b = P.rankSearch(items, { q, sort, now: NOW });
-      assert.deepEqual(a.map((r) => [r.id, r._score]), b.map((r) => [r.id, r._score]), `q="${q}" sort=${sort}`);
-    }
-  }
-  assert.deepEqual(core.rankSearch(items, { q: 'ham so', filters: { gradeId: '10', subjectId: 'toán'.normalize() }, now: NOW }).map((r) => r.id), P.rankSearch(items, { q: 'ham so', filters: { gradeId: '10', subjectId: 'toán'.normalize() }, now: NOW }).map((r) => r.id));
+await t('rankSearch: khớp tên đứng đầu, lọc theo khối/môn, sắp xếp hợp lệ', () => {
+  assert.equal(core.rankSearch(items, { q: 'ham so', now: NOW })[0].id, 'a');
+  assert.deepEqual(core.rankSearch(items, { q: 'ham so', filters: { gradeId: '10', subjectId: 'toán' }, now: NOW }).map((r) => r.id), ['a']);
+  assert.equal(core.rankSearch(items, { q: 'khong co tu nay', now: NOW }).length, 0);
+  for (const sort of [undefined, 'newest', 'popular', 'title']) assert.equal(core.rankSearch(items, { q: '', sort, now: NOW }).length, items.length);
+  assert.throws(() => core.rankSearch(items, { q: '', sort: 'bay-ba', now: NOW }), /sort/);
 });
 
 console.log('2) Tách ý định (parseIntent)');
