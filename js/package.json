@@ -5,6 +5,7 @@
     "test:client": "node tests/ai-search.test.mjs",
     "emulators": "firebase emulators:start --project demo-thpt",
     "seed": "node scripts/seed.mjs",
+    "make-admin": "node scripts/make-admin.mjs",
     "seed:emulator": "FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 FIREBASE_AUTH_EMULATOR_HOST=127.0.0.1:9099 GCLOUD_PROJECT=demo-thpt node scripts/seed.mjs",
     "test:rules": "firebase emulators:exec --only firestore --project demo-thpt \"node --test tests/rules.test.mjs\""
   },
