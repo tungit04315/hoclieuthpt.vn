@@ -1,5 +1,6 @@
-// Chế độ DEMO (không cần Firebase). Muốn dùng Firebase thật, đổi thành: import { Api } from './firebase-api.js';
-import { Api } from './mock-api.js';
+// Dữ liệu thật: Firebase (Authentication + Firestore + Storage, không dùng Cloud Functions).
+// Muốn chạy thử không cần Firebase (dữ liệu giả lưu trong trình duyệt), đổi thành: import { Api } from './mock-api.js';
+import { Api } from './firebase-api.js';
 import { initAssistant } from './ai-assistant.js';
 
 /* ===== Tiện ích ===== */
@@ -73,7 +74,7 @@ async function doLogin() {
 }
 $('#loginForm').onsubmit = e => { e.preventDefault(); doLogin() };
 // Dùng thử nhanh (chỉ hiện ở chế độ demo)
-$('#demoBox').hidden = !Api.register;
+$('#demoBox').hidden = Api.isDemo === false;
 $$('[data-demo]').forEach(b => b.onclick = () => { const [a, p] = b.dataset.demo.split('|'); $('#acc').value = a; $('#pw').value = p; mark('accBox', false); mark('pwBox', false); doLogin() });
 
 async function enter(user) {
@@ -122,7 +123,7 @@ async function doRegister() {
   if (!isEmail(acc) && !isPhone(acc)) return mark('regAccBox', true, 'Email hoặc số điện thoại không hợp lệ'), toast('Email hoặc số điện thoại không hợp lệ', 'err');
   if (pw.length < 6) return mark('regPwBox', true, 'Mật khẩu phải có ít nhất 6 ký tự'), toast('Mật khẩu phải có ít nhất 6 ký tự', 'err');
   if (pw !== pw2) return mark('regPw2Box', true, 'Mật khẩu nhập lại không khớp'), toast('Mật khẩu nhập lại không khớp', 'err');
-  if (!Api.register) return toast('Chế độ Firebase chưa hỗ trợ đăng ký — hãy dùng chế độ demo (mock-api.js)');
+  if (!Api.register) return toast('Chưa hỗ trợ đăng ký tài khoản');
   const b = $('#regBtn'); b.disabled = true; b.textContent = 'Đang tạo tài khoản…';
   try { entering = true; const u = await Api.register({identifier: acc, password: pw}); toast('Đăng ký thành công!'); await enter(u) }
   catch (e) { fail(e); await Api.logout().catch(() => {}) }

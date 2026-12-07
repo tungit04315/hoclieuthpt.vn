@@ -7,9 +7,11 @@ export const firebaseConfig = {
   appId: "1:557952378082:web:54ea6f3047baa479db2abb",
   measurementId: "G-GV9LJXJBTG"
 };
-export const REGION = 'asia-southeast1';
 
-// true  = dùng Firebase Emulator trên máy (cần chạy `firebase emulators:start`)
-// false = dùng Firebase thật (cần bật Authentication, tạo tài khoản và deploy Functions)
-const FORCE_EMULATOR = true;
+// Dự án KHÔNG dùng Cloud Functions: toàn bộ dữ liệu đi thẳng Authentication + Firestore + Storage,
+// được bảo vệ bằng Security Rules (firestore.rules, storage.rules).
+
+// true  = dùng Firebase Emulator trên máy khi mở trang bằng localhost (chạy `firebase emulators:start`)
+// false = luôn dùng Firebase thật (mặc định)
+const FORCE_EMULATOR = false;
 export const USE_EMULATOR = FORCE_EMULATOR && (location.hostname === 'localhost' || location.hostname === '127.0.0.1');
